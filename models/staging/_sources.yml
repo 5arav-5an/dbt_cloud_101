@@ -1,0 +1,13 @@
+version: 2
+
+sources:
+  - name: bigquery_data
+    description: "Raw data sources for NY Taxi rides"
+    database: project-768d960e-e7e5-4b99-85c # Project ID
+    schema: taxi_dataset # Dataset name
+    tables:
+      - name: green_external_partitioned_clustered
+      - name: yellow_external_partitioned_clustered
+
+
+   

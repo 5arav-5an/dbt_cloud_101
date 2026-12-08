@@ -1,0 +1,142 @@
+version: 2
+
+models:
+  - name: fct_trips
+    description: >
+      One row per taxi trip (yellow and green unioned), deduplicated on
+      vendor + pickup time + pickup zone + service type, and enriched with
+      the payment type description.
+    columns:
+      - name: trip_id
+        description: Surrogate key (hash of vendor, pickup time, pickup zone, service type).
+        data_tests:
+          - unique
+          - not_null
+
+      - name: service_type
+        description: Taxi service the trip belongs to.
+        data_tests:
+          - not_null
+          - accepted_values:
+              # Adjust casing to whatever int_trips_unioned emits
+              arguments:
+                values: ['Yellow', 'Green']
+
+      - name: vendor_id
+        description: TPEP/LPEP provider code.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 4]
+                quote: false
+              config:
+                severity: warn   # new vendor codes appear occasionally
+
+      - name: pickup_datetime
+        data_tests:
+          - not_null
+
+      - name: dropoff_datetime
+        data_tests:
+          - not_null
+
+      - name: pickup_location_id
+        description: TLC taxi zone of pickup.
+        data_tests:
+          - not_null
+
+      - name: payment_type
+        description: Payment code. NULL source values are mapped to 0 (unknown).
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('payment_type_lookup')
+                field: payment_type
+              config:
+                severity: warn   # a new code upstream should alert, not block the build
+
+      - name: payment_type_description
+        data_tests:
+          - not_null
+
+      - name: trip_distance
+        data_tests:
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: ">= 0"
+              config:
+                severity: warn
+
+      - name: total_amount
+        data_tests:
+          - not_null
+
+    data_tests:
+      # A trip cannot end before it starts
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "dropoff_datetime >= pickup_datetime"
+          config:
+            severity: warn
+
+seeds:
+  - name: payment_type_lookup
+    description: Mapping of TLC payment type codes to descriptions.
+    columns:
+      - name: payment_type
+        description: Payment code. Must be unique or the join in fct_trips fans out.
+        data_tests:
+          - unique
+          - not_null
+      - name: description
+        data_tests:
+          - not_null
+
+# ---------------------------------------------------------------------------
+# Unit tests (dbt 1.8+): test the LOGIC with tiny mocked inputs, no warehouse data.
+# Columns not listed in a given row default to NULL.
+# ---------------------------------------------------------------------------
+unit_tests:
+  - name: fct_trips_dedupes_and_keeps_deterministic_row
+    description: >
+      Two rows share the dedupe key. The one with the earlier dropoff wins;
+      when dropoffs tie, the higher total_amount wins.
+    model: fct_trips
+    given:
+      - input: ref('int_trips_unioned')
+        rows:
+          # Group A: earlier dropoff should win
+          - {vendor_id: 1, service_type: 'Yellow', pickup_location_id: 10, pickup_datetime: '2024-01-01 10:00:00', dropoff_datetime: '2024-01-01 10:20:00', total_amount: 20.0, payment_type: 1}
+          - {vendor_id: 1, service_type: 'Yellow', pickup_location_id: 10, pickup_datetime: '2024-01-01 10:00:00', dropoff_datetime: '2024-01-01 10:30:00', total_amount: 99.0, payment_type: 1}
+          # Group B: dropoff ties, higher total_amount should win
+          - {vendor_id: 2, service_type: 'Green', pickup_location_id: 20, pickup_datetime: '2024-01-01 11:00:00', dropoff_datetime: '2024-01-01 11:15:00', total_amount: 10.0, payment_type: 2}
+          - {vendor_id: 2, service_type: 'Green', pickup_location_id: 20, pickup_datetime: '2024-01-01 11:00:00', dropoff_datetime: '2024-01-01 11:15:00', total_amount: 15.0, payment_type: 2}
+      - input: ref('payment_type_lookup')
+        rows:
+          - {payment_type: 1, description: 'Credit card'}
+          - {payment_type: 2, description: 'Cash'}
+    expect:
+      rows:
+        - {vendor_id: 1, service_type: 'Yellow', total_amount: 20.0}
+        - {vendor_id: 2, service_type: 'Green', total_amount: 15.0}
+
+  - name: fct_trips_handles_null_and_unmapped_payment_types
+    description: >
+      NULL payment_type becomes 0, and any code without a lookup row gets
+      the description 'Unknown'. No trip is lost (left join).
+    model: fct_trips
+    given:
+      - input: ref('int_trips_unioned')
+        rows:
+          - {vendor_id: 1, service_type: 'Yellow', pickup_location_id: 1, pickup_datetime: '2024-01-01 08:00:00', dropoff_datetime: '2024-01-01 08:10:00', payment_type: null}
+          - {vendor_id: 1, service_type: 'Yellow', pickup_location_id: 2, pickup_datetime: '2024-01-01 09:00:00', dropoff_datetime: '2024-01-01 09:10:00', payment_type: 99}
+          - {vendor_id: 1, service_type: 'Yellow', pickup_location_id: 3, pickup_datetime: '2024-01-01 10:00:00', dropoff_datetime: '2024-01-01 10:10:00', payment_type: 1}
+      - input: ref('payment_type_lookup')
+        rows:
+          - {payment_type: 1, description: 'Credit card'}
+    expect:
+      rows:
+        - {pickup_location_id: 1, payment_type: 0,  payment_type_description: 'Unknown'}
+        - {pickup_location_id: 2, payment_type: 99, payment_type_description: 'Unknown'}
+        - {pickup_location_id: 3, payment_type: 1,  payment_type_description: 'Credit card'}

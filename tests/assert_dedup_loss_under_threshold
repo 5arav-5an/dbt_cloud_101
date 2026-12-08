@@ -1,0 +1,20 @@
+-- Singular test: fails if deduplication discards more than 1% of source rows.
+-- A dbt test passes when it returns ZERO rows, so we only return a row on failure.
+-- This turns "silent dropping" into a visible, alertable signal.
+
+with source_count as (
+    select count(*) as n from {{ ref('int_trips_unioned') }}
+),
+
+final_count as (
+    select count(*) as n from {{ ref('fct_trips') }}
+)
+
+select
+    s.n as source_rows,
+    f.n as final_rows,
+    s.n - f.n as dropped_rows,
+    (s.n - f.n) * 1.0 / nullif(s.n, 0) as dropped_pct
+from source_count s
+cross join final_count f
+where (s.n - f.n) * 1.0 / nullif(s.n, 0) > 0.01
